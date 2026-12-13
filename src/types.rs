@@ -101,8 +101,8 @@ pub const TAG_PREDICTOR: u16 = 317;
 /// WhitePoint (TIFF 6.0 §20 "RGB Image Colorimetry", RATIONAL × 2):
 /// the CIE 1931 xy chromaticity of the image white point. No default.
 pub const TAG_WHITE_POINT: u16 = 318;
-/// PrimaryChromaticities (TIFF 6.0 §20, RATIONAL × 6): red[x], red[y],
-/// green[x], green[y], blue[x], blue[y]. No default.
+/// PrimaryChromaticities (TIFF 6.0 §20, RATIONAL × 6): `red[x]`, `red[y]`,
+/// `green[x]`, `green[y]`, `blue[x]`, `blue[y]`. No default.
 pub const TAG_PRIMARY_CHROMATICITIES: u16 = 319;
 
 pub const TAG_COLOR_MAP: u16 = 320;

@@ -7,7 +7,7 @@
 //! gray display planes).
 //!
 //! The contract vocabulary (`decode`, `decode_with`, `decode_all`, …)
-//! lives in [`crate::api`]; this module holds the IFD-level engine and
+//! lives in `crate::api`; this module holds the IFD-level engine and
 //! the TIFF-specific depth entry points ([`decode_page_with`],
 //! [`decode_page_at_with`], [`decode_pages_with`]).
 

@@ -647,7 +647,7 @@ pub fn composite_ycbcr_packed(
 
 /// Deep (9..=16-bit) packed `Y Cb Cr` segment into an `Rgb48Le`
 /// destination: the BT.601 matrix evaluated at the stream's own
-/// precision ([`ycbcr_to_rgb_raw`]), then widened by bit replication.
+/// precision (`ycbcr_to_rgb_raw`), then widened by bit replication.
 #[allow(clippy::too_many_arguments)]
 pub fn composite_ycbcr48_packed(
     seg: &JpegSegment,

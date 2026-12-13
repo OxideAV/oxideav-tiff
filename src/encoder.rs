@@ -1146,7 +1146,7 @@ pub enum TiffCompression {
     /// ("PhotometricInterpretation … shall not be 3 (palette color)
     /// nor 4 (transparency mask)"; the bit-depth rules restrict the
     /// rest). The `JPEGTables` field (tag 347) is written under the
-    /// default [`JpegTablesLayout::Shared`].
+    /// default [`JpegTablesLayout::Shared`](crate::JpegTablesLayout::Shared).
     Jpeg(JpegOptions),
 }
 
