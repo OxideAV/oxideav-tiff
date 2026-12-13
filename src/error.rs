@@ -5,7 +5,7 @@
 //! default `registry` feature off — i.e. without depending on
 //! `oxideav-core` at all. When the `registry` feature is on (the
 //! default) a `From<TiffError> for oxideav_core::Error` impl is enabled
-//! in [`crate::registry`] so the `Decoder` / `Encoder` trait surface
+//! in `crate::registry` so the `Decoder` / `Encoder` trait surface
 //! still interoperates cleanly.
 //!
 //! The variants are the image-crate contract's floor

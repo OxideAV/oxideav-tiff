@@ -150,14 +150,23 @@
 //! the image, and [`EncodePage`] / [`encode_page`] / [`encode_pages`]
 //! expose every pixel kind, sub-IFD and page option the writer has.
 //!
-//! The default `registry` Cargo feature pulls in `oxideav-core` (and
-//! `oxideav-mjpeg`, which the JPEG-in-TIFF *decode* path routes
-//! through) and exposes the framework adapters: [`register`] (fleet
-//! signature, `&mut RuntimeContext`), [`register_codecs`] /
-//! [`register_containers`], [`make_decoder`] / [`make_encoder`], the
-//! TIFF container demuxer + muxer + probe, and the
-//! `TiffImage` ⇄ `VideoFrame` bridge. The framework `Decoder` /
-//! `Encoder` call the standalone functions — one implementation.
+#![cfg_attr(
+    feature = "registry",
+    doc = r#"
+The default `registry` Cargo feature pulls in `oxideav-core` (and
+`oxideav-mjpeg`, which the JPEG-in-TIFF *decode* path routes
+through) and exposes the framework adapters: [`register`] (fleet
+signature, `&mut RuntimeContext`), [`register_codecs`] /
+[`register_containers`], [`make_decoder`] / [`make_encoder`], the
+TIFF container demuxer + muxer + probe, and the
+`TiffImage` ⇄ `VideoFrame` bridge. The framework `Decoder` /
+`Encoder` call the standalone functions — one implementation.
+"#
+)]
+#![cfg_attr(
+    not(feature = "registry"),
+    doc = "Enable `registry` for the TIFF container and conversions between [`TiffImage`] and framework frames."
+)]
 
 // internal — exposed for tests/fuzz; not part of the stable API
 #[doc(hidden)]

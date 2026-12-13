@@ -18,7 +18,7 @@
 //!   without decoding pixels.
 //!
 //! None of these depend on `oxideav-core`; with the `registry` feature
-//! [`crate::registry`] adds the `From<TiffImage> for VideoFrame`
+//! `crate::registry` adds the `From<TiffImage> for VideoFrame`
 //! conversion and its inverse so the framework `Decoder` / `Encoder`
 //! are thin adapters over the same functions.
 
@@ -30,7 +30,7 @@ use crate::metadata::{TiffFormatInfo, TiffMetadata};
 /// Pixel layouts the standalone `oxideav-tiff` API can produce / consume.
 ///
 /// Variant names mirror `oxideav_core::PixelFormat` exactly, so the
-/// [`crate::registry`] conversion layer is a 1:1 match-and-rebuild
+/// `crate::registry` conversion layer is a 1:1 match-and-rebuild
 /// rather than a re-pack. Every TIFF layout this crate emits is packed
 /// (one plane, `stride == width × bytes_per_pixel`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -302,7 +302,7 @@ impl Default for ColorInfo {
 /// descriptive field set is on [`TiffMetadata`] (through [`Page`] /
 /// [`crate::decode_page`]). With the `registry` feature the same four
 /// payloads travel as framework `MetadataBlob`s
-/// ([`crate::metadata_to_blobs`] / [`crate::metadata_from_blobs`]).
+/// (`crate::metadata_to_blobs` / `crate::metadata_from_blobs`).
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Metadata {
