@@ -940,19 +940,19 @@ datastream produced by the crate's **own T.81 encoder**
 ```rust
 use oxideav_tiff::{
     encode_page, rgb24_to_ycbcr24, EncodePage, EncodePixelFormat, JpegOptions,
-    JpegProcess, JpegTablesLayout, PageExtras, TiffCompression,
+    PageExtras, TiffCompression,
 };
 # let (width, height) = (64u32, 64u32);
 # let rgb = vec![0u8; 64 * 64 * 3];
 
 let ycc = rgb24_to_ycbcr24(&rgb);          // §21 default coefficients
-let mut page = EncodePage {
+let mut page = EncodePage::new(
     width, height,
-    kind: EncodePixelFormat::YCbCrSubsampled24 { pixels: &ycc, subsampling: (2, 2) },
-    compression: TiffCompression::Jpeg(JpegOptions { quality: 90, ..JpegOptions::default() }),
-    predictor: false, planar: false, tiling: None, bigtiff: false,
-    extras: PageExtras::default(),
-};
+    EncodePixelFormat::YCbCrSubsampled24 { pixels: &ycc, subsampling: (2, 2) },
+    TiffCompression::Jpeg(JpegOptions::default().with_quality(90)),
+    false, false, None, false, // no predictor, chunky, strips, classic TIFF
+    PageExtras::default(),
+);
 page.extras.rows_per_strip = Some(16);     // a multiple of the 4:2:0 MCU height
 let tiff = encode_page(&page)?;
 # Ok::<(), Box<dyn std::error::Error>>(())
