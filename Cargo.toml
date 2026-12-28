@@ -22,7 +22,7 @@ categories = ["multimedia::encoding", "multimedia::images"]
 # contract (`probe` / `info` / `decode*` / `encode*`, `TiffImage`,
 # `TiffError`) plus the `Page` / `EncodePage` depth API and never
 # references `oxideav-core`.
-oxideav-core = { version = "0.1", optional = true }
+oxideav-core = { version = "0.3", optional = true }
 # `oxideav-mjpeg` is the foundational JPEG codec for the workspace and
 # is the only way to decode Compression=7 (TIFF Tech Note 2 JPEG-in-TIFF)
 # strips/tiles, each of which is itself a complete ISO JPEG datastream.

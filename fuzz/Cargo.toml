@@ -43,7 +43,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 # The registry targets build frames / parameters / blobs with the
 # framework types the crate's `registry` feature adapts.
-oxideav-core = "0.1"
+oxideav-core = "0.3"
 
 [dependencies.oxideav-tiff]
 path = ".."
