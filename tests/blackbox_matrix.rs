@@ -2893,20 +2893,72 @@ fn writer_compressions() -> Vec<(String, TiffCompression, bool)> {
     v
 }
 
-/// `tiffinfo -D` (directory + a full data read) must exit clean and
-/// print nothing on stderr.
-fn tiffinfo_clean(path: &Path, read_data: bool) -> Result<(), String> {
+const NO_ZSTD: &str = ": ZSTD compression support is not configured.";
+
+/// Some libtiff builds report a missing Zstd codec even in directory-only
+/// mode. Accept only that diagnostic, after checking the directory was read.
+fn tiffinfo_clean(path: &Path, read_data: bool, zstd: bool) -> Result<bool, String> {
     let mut cmd = Command::new("tiffinfo");
     if read_data {
         cmd.arg("-D");
     }
     let out = cmd.arg(path).output().map_err(|e| e.to_string())?;
     let err = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() || !err.trim().is_empty() {
-        return Err(format!(
-            "tiffinfo: {}",
-            err.lines().next().unwrap_or("non-zero exit")
-        ));
+    if out.status.success() && err.trim().is_empty() {
+        return Ok(true);
+    }
+    let unavailable = |line: &str| line.ends_with(NO_ZSTD);
+    if zstd
+        && !err.is_empty()
+        && err.lines().all(unavailable)
+        && String::from_utf8_lossy(&out.stdout).contains("Compression Scheme: ZSTD")
+    {
+        return Ok(false);
+    }
+    Err(format!(
+        "tiffinfo: {}",
+        err.lines()
+            .find(|line| !unavailable(line))
+            .or_else(|| err.lines().next())
+            .unwrap_or("non-zero exit")
+    ))
+}
+
+/// A libtiff build without Zstd can still check the directory. When
+/// the independent Zstd CLI is installed, also compare the unpacked
+/// strip/tile payloads. This does not count as a TIFF pixel reader.
+fn verify_zstd_payloads(bytes: &[u8], scratch: &Path) -> Result<(), String> {
+    let (offsets, counts) = if tiff_tag_u32(bytes, 322).is_some() {
+        (324, 325)
+    } else {
+        (273, 279)
+    };
+    let offsets = tiff_tag_u32(bytes, offsets).ok_or("missing chunk offsets")?;
+    let counts = tiff_tag_u32(bytes, counts).ok_or("missing chunk lengths")?;
+    if offsets.is_empty() || offsets.len() != counts.len() {
+        return Err("invalid Zstd chunk table".into());
+    }
+    let mut stream = Vec::new();
+    let mut expected = Vec::new();
+    for (off, count) in offsets.into_iter().zip(counts) {
+        let frame = bytes
+            .get(off as usize..)
+            .and_then(|data| data.get(..count as usize))
+            .ok_or("short Zstd chunk")?;
+        // The largest fixture is 300×200 with at most four 64-bit samples.
+        let raw = oxideav_tiff::compress::unpack_zstd(frame, 4 * 1024 * 1024)
+            .map_err(|e| e.to_string())?;
+        expected.extend_from_slice(&raw);
+        stream.extend_from_slice(frame);
+    }
+    // Each strip is a complete frame. Concatenation lets us make just
+    // one tool invocation for the whole image, including planar data.
+    let file = scratch.with_extension("zst");
+    fs::write(&file, stream).map_err(|e| e.to_string())?;
+    let actual = run("zstd", &[s("-dqc"), p(&file)]);
+    let _ = fs::remove_file(file);
+    if actual? != expected {
+        return Err("Zstd CLI and TIFF decoder disagree on the decompressed bytes".into());
     }
     Ok(())
 }
@@ -3045,6 +3097,8 @@ struct WriterTally {
 fn writer_matrix(tag: &str, w: u32, h: u32, full: bool) -> WriterTally {
     let dir = TempDir::new(tag);
     let r = Rasters::new(w, h);
+    let zstd_cli = have("zstd");
+    let checked = &AtomicUsize::new(0);
     let comps = writer_compressions();
     // (name, bytes, tol)
     let mut files: Vec<(String, PathBuf, Tol)> = Vec::new();
@@ -3139,7 +3193,12 @@ fn writer_matrix(tag: &str, w: u32, h: u32, full: bool) -> WriterTally {
                         let subsampled_tiles = desc.contains("photo=6")
                             && desc.contains("tiled=true")
                             && !desc.contains("sub=1,1");
-                        tiffinfo_clean(path, !subsampled_tiles)?;
+                        let zstd = pages[0].layout.compression == Some(50000);
+                        let missing_zstd = !tiffinfo_clean(path, !subsampled_tiles, zstd)?;
+                        if missing_zstd && zstd_cli {
+                            verify_zstd_payloads(&bytes, &scratch)?;
+                            checked.fetch_add(1, Ordering::Relaxed);
+                        }
                         let first = check_page(path, 0, &pages[0], *tol, &scratch);
                         let second = if *tol == Tol::Exact {
                             second_reader(path, 0, &pages[0], &scratch)
@@ -3153,6 +3212,14 @@ fn writer_matrix(tag: &str, w: u32, h: u32, full: bool) -> WriterTally {
                             // The primary reader mis-reads a few
                             // layouts (see `run_case`).
                             (Err(_), Ok(true)) => Ok(1),
+                            // For YCbCr the primary reader already *is* tiff2rgba.
+                            (Err(e), _)
+                                if missing_zstd
+                                    && e.starts_with("YCbCr vs tiff2rgba: tiff2rgba ")
+                                    && e.ends_with(NO_ZSTD) =>
+                            {
+                                Ok(0)
+                            }
                             (Err(e), _) => match rgba_reader(path, 0, &pages[0], *tol, &scratch) {
                                 Ok(()) => Ok(1),
                                 // Every reader refuses the page.
@@ -3185,12 +3252,14 @@ fn writer_matrix(tag: &str, w: u32, h: u32, full: bool) -> WriterTally {
     let [none, one, two] = counts.map(AtomicUsize::into_inner);
     eprintln!(
         "blackbox matrix [{tag}]: {} files written by this crate, {} failing; {} confirmed by two \
-         black-box readers, {} by one, {} in layouts no black-box reader here reads",
+         black-box readers, {} by one, {} in layouts no black-box reader here reads; \
+         {} payloads checked separately with zstd",
         files.len(),
         bad.len(),
         two,
         one,
-        none
+        none,
+        checked.load(Ordering::Relaxed)
     );
     for b in &bad {
         eprintln!("  FAIL {b}");
