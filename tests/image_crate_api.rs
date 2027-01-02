@@ -795,3 +795,93 @@ fn deprecated_wrappers_keep_the_historical_shapes() {
         assert_eq!(img.format, want, "{kind:?}");
     }
 }
+
+#[test]
+fn indexed_reader_decodes_mixed_pages_on_demand() {
+    use oxideav_tiff::TiffReader;
+    let frames = [
+        Frame::new(image(PixelFormat::Gray8, 5, 3), 0),
+        Frame::new(image(PixelFormat::Rgb24, 11, 6), 1),
+    ];
+    for big in [false, true] {
+        let data = encode_all(&frames, &EncodeOptions::default().with_bigtiff(big)).unwrap();
+        let reader = TiffReader::open(&data).unwrap();
+        assert_eq!(reader.page_count(), 2);
+        for i in [1, 0, 1] {
+            let expected = &frames[i].image;
+            let header = reader.page_info(i).unwrap();
+            assert_eq!(
+                (header.width, header.height, header.format),
+                (expected.width, expected.height, expected.format)
+            );
+            assert_eq!(header.frames, 2);
+            assert_eq!(header.big_tiff, big);
+            assert_eq!(
+                reader.page_metadata(i).unwrap().page_number,
+                Some((i as u16, 2))
+            );
+            assert!(reader.sub_ifd_offsets(i).unwrap().is_empty());
+            assert_eq!(reader.decode_page(i).unwrap().image, *expected);
+            let pos = reader.page_offset(i).unwrap();
+            assert_eq!(
+                oxideav_tiff::decode_page_at(&data, pos).unwrap().image,
+                *expected
+            );
+        }
+        assert!(reader.page_info(usize::MAX).is_err());
+        assert!(reader.decode_page(2).is_err());
+        let limits = oxideav_tiff::DecodeOptions::default().with_max_width(5);
+        assert!(reader.decode_page_with(1, &limits).is_err());
+        assert_eq!(
+            reader.decode_page_with(0, &limits).unwrap().image,
+            frames[0].image
+        );
+    }
+}
+
+#[test]
+fn directory_index_checks_links_but_defers_unrelated_tag_values() {
+    use oxideav_tiff::TiffReader;
+    let frames = [
+        Frame::new(image(PixelFormat::Rgb24, 4, 3), 0),
+        Frame::new(image(PixelFormat::Rgb24, 8, 5), 1),
+    ];
+    let mut bytes = encode_all(&frames, &EncodeOptions::default()).unwrap();
+    let reader = TiffReader::open(&bytes).unwrap();
+    let second = reader.page_offset(1).unwrap() as usize;
+    let first = reader.page_offset(0).unwrap() as u32;
+    let count = u16::from_le_bytes(bytes[second..second + 2].try_into().unwrap()) as usize;
+    let link = second + 2 + 12 * count;
+    // Out-of-line field on the second page points past the file.
+    bytes[second + 4..second + 6].copy_from_slice(&4u16.to_le_bytes());
+    bytes[second + 6..second + 10].copy_from_slice(&3u32.to_le_bytes());
+    bytes[second + 10..second + 14].copy_from_slice(&u32::MAX.to_le_bytes());
+    let r = TiffReader::open(&bytes).unwrap();
+    assert_eq!(info(&bytes).unwrap().frames, 2);
+    assert_eq!(r.decode_page(0).unwrap().image, frames[0].image);
+    assert!(r.page_info(1).is_err());
+    assert!(decode_all(&bytes).is_err());
+    assert!(TiffReader::open(&bytes[..link + 3]).is_err());
+    bytes[link..link + 4].copy_from_slice(&first.to_le_bytes());
+    assert!(TiffReader::open(&bytes).is_err());
+    bytes[4..8].fill(0);
+    assert!(TiffReader::open(&bytes).is_err());
+}
+
+#[test]
+fn directory_index_reads_big_endian_links_and_counts() {
+    use oxideav_tiff::TiffReader;
+    let bytes = b"MM\x00\x2a\x00\x00\x00\x08\x00\x00\x00\x00\x00\x0e\x00\x00\x00\x00\x00\x00";
+    let r = TiffReader::open(bytes).unwrap();
+    assert_eq!((r.page_count(), r.page_offset(1).unwrap()), (2, 14));
+    let mut big = b"MM\x00\x2b\x00\x08\x00\x00".to_vec();
+    for word in [16u64, 0, 32, 0, 0] {
+        big.extend(word.to_be_bytes());
+    }
+    let r = TiffReader::open(&big).unwrap();
+    assert_eq!((r.page_count(), r.page_offset(1).unwrap()), (2, 32));
+    for bad in [u64::MAX, 1 << 32, 1 << 63] {
+        big[32..40].copy_from_slice(&bad.to_be_bytes());
+        assert!(TiffReader::open(&big).is_err());
+    }
+}

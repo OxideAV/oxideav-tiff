@@ -484,6 +484,9 @@ fn foreign_subifd_pointer_typed_ifd13_reads() {
         .as_u64_vec(hdr.byte_order)
         .expect("type 13 reads as offset");
     assert_eq!(offs, vec![child_ifd_off as u64]);
+    let reader = oxideav_tiff::TiffReader::open(&f).unwrap();
+    assert_eq!(reader.page_count(), 1);
+    assert_eq!(reader.sub_ifd_offsets(0).unwrap(), offs);
     let child = decode_page_at(&f, offs[0]).unwrap();
     assert_eq!(child.image.planes[0].data, child_px.to_vec());
 }

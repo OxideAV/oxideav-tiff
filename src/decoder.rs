@@ -114,38 +114,21 @@ pub fn decode_page_at_with(input: &[u8], ifd_offset: u64, opts: &DecodeOptions) 
 /// Decode every IFD on the next-IFD chain (all pages of a multi-page
 /// TIFF / BigTIFF), one [`Page`] per IFD in file order.
 pub fn decode_pages_with(input: &[u8], opts: &DecodeOptions) -> Result<Vec<Page>> {
-    let header = parse_header(input)?;
-    let mut out = Vec::new();
-    for entries in ifd_chain(input, &header)? {
-        out.push(decode_page_entries(input, &header, &entries, opts)?);
-    }
-    Ok(out)
+    let reader = crate::TiffReader::open(input)?;
+    (0..reader.page_count())
+        .map(|i| reader.decode_page_with(i, opts))
+        .collect()
 }
 
-/// Walk the next-IFD chain from the header, parsing every IFD (no
-/// pixel work). Rejects a cyclic chain and an empty file.
+/// Materialise all directories for the registry adapters.
+#[cfg(feature = "registry")]
 pub(crate) fn ifd_chain(input: &[u8], header: &ParsedHeader) -> Result<Vec<Vec<Entry>>> {
-    let bo = header.byte_order;
-    let variant = header.variant;
-    let mut out = Vec::new();
-    let mut next = header.first_ifd_offset;
-    let mut visited: Vec<u64> = Vec::new();
-    while next != 0 {
-        // Cycle guard: the next-IFD chain must not loop. Unbounded
-        // input is hostile data; check that we haven't already seen
-        // this offset.
-        if visited.contains(&next) {
-            return Err(Error::invalid("TIFF: cyclic next-IFD pointer"));
-        }
-        visited.push(next);
-        let (entries, n) = parse_ifd(input, bo, variant, next)?;
-        out.push(entries);
-        next = n;
-    }
-    if out.is_empty() {
-        return Err(Error::invalid("TIFF: no IFDs in file"));
-    }
-    Ok(out)
+    crate::ifd::directory_offsets(input, header)?
+        .into_iter()
+        .map(|offset| {
+            parse_ifd(input, header.byte_order, header.variant, offset).map(|(entries, _)| entries)
+        })
+        .collect()
 }
 
 /// Decode one parsed IFD into a [`Page`]: pixels, then the colour

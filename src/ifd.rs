@@ -348,40 +348,79 @@ pub fn parse_ifd(
     variant: TiffVariant,
     offset: u64,
 ) -> Result<(Vec<Entry>, u64)> {
+    let directory = directory(input, bo, variant, offset)?;
     match variant {
-        TiffVariant::Classic => parse_ifd_classic(input, bo, offset),
-        TiffVariant::Big => parse_ifd_big(input, bo, offset),
+        TiffVariant::Classic => parse_ifd_classic(input, bo, directory),
+        TiffVariant::Big => parse_ifd_big(input, bo, directory),
     }
 }
 
-fn parse_ifd_classic(input: &[u8], bo: ByteOrder, offset: u64) -> Result<(Vec<Entry>, u64)> {
-    // Classic TIFF stores `offset` as a 32-bit field, but the
-    // `parse_ifd` public surface widens it to u64; an attacker can
-    // pass `u64::MAX` via the BigTIFF-typed entry path or via a
-    // hand-crafted `decode_page` driver, so all `off + N` arithmetic
-    // must go through `checked_add`.
-    let off = offset as usize;
-    let off_plus_2 = off
-        .checked_add(2)
-        .ok_or_else(|| Error::invalid("TIFF: IFD offset overflow"))?;
-    if off_plus_2 > input.len() {
-        return Err(Error::invalid("TIFF: IFD start past EOF"));
+/// Validated directory extent. Computing it needs only the entry count
+/// and the next pointer, including for pages with out-of-line tag data.
+struct Directory {
+    entries_start: usize,
+    count: usize,
+    next: u64,
+}
+
+fn directory(input: &[u8], bo: ByteOrder, variant: TiffVariant, offset: u64) -> Result<Directory> {
+    let (count_bytes, entry_bytes, link_bytes) = match variant {
+        TiffVariant::Classic => (2, 12, 4),
+        TiffVariant::Big => (8, 20, 8),
+    };
+    let offset =
+        usize::try_from(offset).map_err(|_| Error::invalid("TIFF: IFD offset overflow"))?;
+    let tail = input
+        .get(offset..)
+        .filter(|b| b.len() >= count_bytes)
+        .ok_or_else(|| Error::invalid("TIFF: IFD start past EOF"))?;
+    let count = match variant {
+        TiffVariant::Classic => usize::from(bo.read_u16(tail)),
+        TiffVariant::Big => usize::try_from(bo.read_u64(tail))
+            .map_err(|_| Error::invalid("BigTIFF: IFD entry count overflow"))?,
+    };
+    let entries_start = offset + count_bytes;
+    let size = count
+        .checked_mul(entry_bytes)
+        .ok_or_else(|| Error::invalid("TIFF: IFD entry count overflow"))?;
+    let link = input[entries_start..]
+        .get(size..)
+        .filter(|b| b.len() >= link_bytes)
+        .ok_or_else(|| Error::invalid("TIFF: IFD truncated"))?;
+    let next = match variant {
+        TiffVariant::Classic => u64::from(bo.read_u32(link)),
+        TiffVariant::Big => bo.read_u64(link),
+    };
+    Ok(Directory {
+        entries_start,
+        count,
+        next,
+    })
+}
+
+pub(crate) fn directory_offsets(input: &[u8], header: &ParsedHeader) -> Result<Vec<u64>> {
+    let mut next = header.first_ifd_offset;
+    let mut offsets = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    while next != 0 {
+        if !seen.insert(next) {
+            return Err(Error::invalid("TIFF: cyclic next-IFD pointer"));
+        }
+        offsets.push(next);
+        next = directory(input, header.byte_order, header.variant, next)?.next;
     }
-    let count = bo.read_u16(&input[off..off_plus_2]) as usize;
-    let entries_start = off_plus_2;
-    let entries_end = entries_start
-        .checked_add(
-            count
-                .checked_mul(12)
-                .ok_or_else(|| Error::invalid("TIFF: IFD entry count overflow"))?,
-        )
-        .ok_or_else(|| Error::invalid("TIFF: IFD entry length overflow"))?;
-    let entries_end_plus_4 = entries_end
-        .checked_add(4)
-        .ok_or_else(|| Error::invalid("TIFF: IFD next-IFD slot overflow"))?;
-    if entries_end_plus_4 > input.len() {
-        return Err(Error::invalid("TIFF: IFD truncated"));
+    if offsets.is_empty() {
+        return Err(Error::invalid("TIFF: no IFDs in file"));
     }
+    Ok(offsets)
+}
+
+fn parse_ifd_classic(input: &[u8], bo: ByteOrder, dir: Directory) -> Result<(Vec<Entry>, u64)> {
+    let Directory {
+        entries_start,
+        count,
+        next,
+    } = dir;
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let base = entries_start + i * 12;
@@ -422,46 +461,17 @@ fn parse_ifd_classic(input: &[u8], bo: ByteOrder, offset: u64) -> Result<(Vec<En
             data,
         });
     }
-    let next_ifd = bo.read_u32(&input[entries_end..entries_end + 4]) as u64;
-    Ok((out, next_ifd))
+    Ok((out, next))
 }
 
-fn parse_ifd_big(input: &[u8], bo: ByteOrder, offset: u64) -> Result<(Vec<Entry>, u64)> {
-    // `offset` is u64 from the BigTIFF header / next-IFD chain; on
-    // 64-bit hosts `u64 as usize` is identity, so the post-cast
-    // checks below must use `checked_add` to catch the attacker
-    // case where `offset == u64::MAX` and `off + 8` would overflow.
-    let off = offset as usize;
-    let off_plus_8 = off
-        .checked_add(8)
-        .ok_or_else(|| Error::invalid("BigTIFF: IFD offset overflow"))?;
-    if off_plus_8 > input.len() {
-        return Err(Error::invalid("BigTIFF: IFD start past EOF"));
-    }
-    let count = bo.read_u64(&input[off..off_plus_8]);
-    let count_us = count as usize;
-    let entries_start = off_plus_8;
-    let entries_end = entries_start
-        .checked_add(
-            count_us
-                .checked_mul(20)
-                .ok_or_else(|| Error::invalid("BigTIFF: IFD entry count overflow"))?,
-        )
-        .ok_or_else(|| Error::invalid("BigTIFF: IFD entry length overflow"))?;
-    let entries_end_plus_8 = entries_end
-        .checked_add(8)
-        .ok_or_else(|| Error::invalid("BigTIFF: IFD next-IFD slot overflow"))?;
-    if entries_end_plus_8 > input.len() {
-        return Err(Error::invalid("BigTIFF: IFD truncated"));
-    }
-    // Cap the upfront entry-list reservation by the smaller of
-    // `count_us` (attacker-claimed) and what the input could actually
-    // back (each entry is 20 bytes); the loop below will reject any
-    // genuinely-truncated tail anyway, but the cap prevents a
-    // 16-byte BigTIFF header from forcing a multi-GiB reserve.
-    let max_possible = input.len() / 20 + 1;
-    let mut out = Vec::with_capacity(count_us.min(max_possible));
-    for i in 0..count_us {
+fn parse_ifd_big(input: &[u8], bo: ByteOrder, dir: Directory) -> Result<(Vec<Entry>, u64)> {
+    let Directory {
+        entries_start,
+        count,
+        next,
+    } = dir;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
         let base = entries_start + i * 20;
         let tag = bo.read_u16(&input[base..base + 2]);
         let field_type = bo.read_u16(&input[base + 2..base + 4]);
@@ -481,7 +491,8 @@ fn parse_ifd_big(input: &[u8], bo: ByteOrder, offset: u64) -> Result<(Vec<Entry>
             if total <= 8 {
                 val_off_slot[..total as usize].to_vec()
             } else {
-                let p = bo.read_u64(val_off_slot) as usize;
+                let p = usize::try_from(bo.read_u64(val_off_slot))
+                    .map_err(|_| Error::invalid("BigTIFF: entry offset exceeds usize"))?;
                 let total = usize::try_from(total)
                     .map_err(|_| Error::invalid("BigTIFF: entry total bytes exceed usize"))?;
                 if p.checked_add(total).is_none_or(|end| end > input.len()) {
@@ -499,8 +510,7 @@ fn parse_ifd_big(input: &[u8], bo: ByteOrder, offset: u64) -> Result<(Vec<Entry>
             data,
         });
     }
-    let next_ifd = bo.read_u64(&input[entries_end..entries_end + 8]);
-    Ok((out, next_ifd))
+    Ok((out, next))
 }
 
 /// Find the first entry with the given tag. None if absent.

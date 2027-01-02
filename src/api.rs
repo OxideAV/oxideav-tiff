@@ -11,15 +11,14 @@ use std::io::{Read, Write};
 #[allow(deprecated)]
 use crate::decoder::DecodedTiff;
 use crate::decoder::{
-    decode_page_at_with, decode_page_with, decode_pages_with, ifd_chain, legacy_display_layout,
-    resolve_color,
+    decode_page_at_with, decode_page_with, decode_pages_with, legacy_display_layout, resolve_color,
 };
 use crate::encoder::{
     AuxIfdEntry, EncodePage, EncodePixelFormat, ExtraSampleKind, PageExtras, RgbColor, encode_pages,
 };
 use crate::error::{Result, TiffError as Error};
 use crate::exif::{OwnedEntry, parse_exif_payload};
-use crate::ifd::{ByteOrder, Entry, TiffVariant, find, parse_header};
+use crate::ifd::{ByteOrder, Entry, ParsedHeader, TiffVariant, find};
 use crate::image::{Frame, ImageInfo, Page, PixelFormat, RgbImage, RgbaImage, TiffImage};
 use crate::metadata::{extract_format_info, extract_metadata};
 use crate::options::{DecodeOptions, EncodeOptions};
@@ -46,9 +45,14 @@ pub fn probe(bytes: &[u8]) -> bool {
 /// the layout [`decode`] would return, the page count, alpha, colour
 /// signalling and metadata presence, plus the TIFF structural extras.
 pub fn info(bytes: &[u8]) -> Result<ImageInfo> {
-    let header = parse_header(bytes)?;
-    let chain = ifd_chain(bytes, &header)?;
-    let entries = &chain[0];
+    crate::TiffReader::open(bytes)?.page_info(0)
+}
+
+pub(crate) fn page_info(
+    header: &ParsedHeader,
+    entries: &[Entry],
+    frames: usize,
+) -> Result<ImageInfo> {
     let bo = header.byte_order;
     let layout = native_layout(entries, bo)?;
     let md = extract_metadata(entries, bo);
@@ -62,7 +66,8 @@ pub fn info(bytes: &[u8]) -> Result<ImageInfo> {
         width,
         height,
         format: layout.format,
-        frames: chain.len() as u32,
+        frames: u32::try_from(frames)
+            .map_err(|_| Error::invalid("TIFF: page count exceeds u32"))?,
         has_alpha: layout.format.has_alpha(),
         color: resolve_color(entries, bo),
         has_icc: md.icc_profile.is_some(),

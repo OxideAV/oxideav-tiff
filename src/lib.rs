@@ -187,6 +187,7 @@ pub mod image;
 pub mod metadata;
 mod options;
 mod par;
+mod reader;
 pub mod tags;
 // internal — exposed for tests/fuzz; not part of the stable API
 #[doc(hidden)]
@@ -241,6 +242,7 @@ pub use image::{
     RgbaImage, TiffImage, TiffPixelFormat,
 };
 pub use options::{DecodeOptions, EncodeOptions};
+pub use reader::TiffReader;
 
 // ---- TIFF-specific depth (the contract is a floor, not a ceiling) ---------
 pub use api::{decode_page, decode_page_at, decode_pages};

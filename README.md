@@ -24,7 +24,7 @@ usable with `default-features = false` and no `oxideav-core`.
 
 ```toml
 [dependencies]
-oxideav-tiff = { version = "0.0.9", default-features = false }
+oxideav-tiff = { version = "0.0", default-features = false }
 ```
 
 ```rust
@@ -63,7 +63,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `TiffImage { width, height, format, planes, color, metadata, palette }` | `PixelFormat` (= `TiffPixelFormat`), one packed `Plane { stride, data }`, `ColorInfo`, `Metadata { icc, exif, xmp, gamma }`, `Palette { entries: Vec<[u8; 4]> }` for `Pal8`. `new(..) -> Result`, `from_rgb8(..) -> Result` / `from_rgba8(..) -> Result` validate geometry (`InvalidData` on a short buffer); `to_rgb8()` / `to_rgba8()` are exact and infallible; `as_bytes()` / `into_raw()`. |
 | `TiffError` (= `Error`) | `InvalidData`, `Unsupported`, `LimitExceeded`, `Io(std::io::Error)`. |
 
-TIFF-specific depth keeps its own names: `decode_page` /
+For random access, `let reader = oxideav_tiff::TiffReader::open(&bytes)?;`
+indexes the top-level directory offsets once. Use `reader.page_count()`,
+`reader.page_info(i)?` or `reader.page_metadata(i)?` without decoding pixels.
+`reader.decode_page(i)?` decodes just that page. Indices start at zero.
+`reader.sub_ifd_offsets(i)?` lists its direct children for `decode_page_at`.
+Indexing checks the chain and directory bounds. Tag values on other pages
+are checked when those pages are requested.
+
+The TIFF-specific functions `decode_page` /
 `decode_page_at` / `decode_pages` return a `Page { image, metadata:
 TiffMetadata, layout: TiffFormatInfo }` (the TIFF 6.0 §8 descriptive
 fields, resolution, orientation, page tags, raw structural tags), and
