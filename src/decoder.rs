@@ -1155,7 +1155,7 @@ pub(crate) fn decode_ifd(
             let inv = photometric == PHOTO_WHITE_IS_ZERO;
             let signed = sample_format == SAMPLE_FORMAT_SINT;
             (
-                build_gray8(&pixel_buf, width, height, inv, signed),
+                build_gray8(pixel_buf, width, height, inv, signed),
                 TiffPixelFormat::Gray8,
             )
         }
@@ -1172,16 +1172,14 @@ pub(crate) fn decode_ifd(
             // Extra samples next to float grayscale are dropped (there
             // is no float gray + alpha layout).
             let inv = photometric == PHOTO_WHITE_IS_ZERO;
-            let img = build_float(
-                &pixel_buf, width, height, n as usize, 1, None, bo, bpsw, inv,
-            )?;
+            let img = build_float(pixel_buf, width, height, n as usize, 1, None, bo, bpsw, inv)?;
             (img, TiffPixelFormat::GrayF32Le)
         }
         (PHOTO_BLACK_IS_ZERO, 1, 16) | (PHOTO_WHITE_IS_ZERO, 1, 16) => {
             let inv = photometric == PHOTO_WHITE_IS_ZERO;
             let signed = sample_format == SAMPLE_FORMAT_SINT;
             (
-                build_gray16le(&pixel_buf, width, height, bo, inv, signed),
+                build_gray16le(pixel_buf, width, height, bo, inv, signed),
                 TiffPixelFormat::Gray16Le,
             )
         }
@@ -1202,17 +1200,17 @@ pub(crate) fn decode_ifd(
                 })
                 .map(|i| (3 + i, extra_samples[i] == EXTRA_SAMPLE_ASSOCIATED_ALPHA));
             let img = build_float(
-                &pixel_buf, width, height, n as usize, 3, alpha, bo, bpsw, false,
+                pixel_buf, width, height, n as usize, 3, alpha, bo, bpsw, false,
             )?;
             let pf = img.format;
             (img, pf)
         }
         (PHOTO_RGB, 3, 8) => (
-            build_rgb24(&pixel_buf, width, height),
+            packed_image(pixel_buf, width, height, TiffPixelFormat::Rgb24),
             TiffPixelFormat::Rgb24,
         ),
         (PHOTO_RGB, 3, 16) => (
-            build_rgb48le(&pixel_buf, width, height, bo),
+            build_rgb48le(pixel_buf, width, height, bo),
             TiffPixelFormat::Rgb48Le,
         ),
         (PHOTO_RGB, 4, 8) if extra_samples == [EXTRA_SAMPLE_UNASSOCIATED_ALPHA] => {
@@ -1221,7 +1219,10 @@ pub(crate) fn decode_ifd(
             // image" — the colour is stored straight, so the four
             // chunky samples are exactly the crate's `Rgba` layout
             // (straight alpha) and are handed back verbatim.
-            (build_rgba(&pixel_buf, width, height), TiffPixelFormat::Rgba)
+            (
+                packed_image(pixel_buf, width, height, TiffPixelFormat::Rgba),
+                TiffPixelFormat::Rgba,
+            )
         }
         (PHOTO_RGB, n, 8) if n >= 4 => {
             // Only reached for the pixel-codec segments (WebP) that the
@@ -1266,7 +1267,7 @@ pub(crate) fn decode_ifd(
                 ((width as u64).div_ceil(2)) as usize
             };
             (
-                build_pal8(&pixel_buf, width, height, &palette, b, row_bytes),
+                build_pal8(pixel_buf, width, height, &palette, b, row_bytes),
                 TiffPixelFormat::Pal8,
             )
         }
@@ -1274,7 +1275,10 @@ pub(crate) fn decode_ifd(
         // coverages per pixel, 0 = no ink, 255 = full ink — handed
         // back verbatim as the `Cmyk` layout; `TiffImage::to_rgb8`
         // applies the §16 additive inversion for display.
-        (PHOTO_CMYK, 4, 8) => (build_cmyk(&pixel_buf, width, height), TiffPixelFormat::Cmyk),
+        (PHOTO_CMYK, 4, 8) => (
+            packed_image(pixel_buf, width, height, TiffPixelFormat::Cmyk),
+            TiffPixelFormat::Cmyk,
+        ),
         (PHOTO_YCBCR, 3, 8) => {
             // Subsampling defaults: 2 horizontal / 2 vertical per
             // TIFF 6.0 §22.
@@ -1700,7 +1704,6 @@ fn decode_strips(
     } else {
         row_bytes * height as usize
     };
-    let mut pixel_buf: Vec<u8> = Vec::with_capacity(buf_cap);
     if rows_per_strip == 0 {
         return Err(Error::invalid("TIFF: RowsPerStrip=0"));
     }
@@ -1712,18 +1715,42 @@ fn decode_strips(
     if strip_offsets.len() < needed {
         return Err(Error::invalid("TIFF: strips did not cover full image"));
     }
-    let decode_strip = |i: usize| -> Result<Vec<u8>> {
-        let (offset, byte_count) = (strip_offsets[i], strip_byte_counts[i]);
-        let start = offset as usize;
-        let end = start
-            .checked_add(byte_count as usize)
-            .ok_or_else(|| Error::invalid(format!("TIFF: strip {i} length overflow")))?;
-        if end > input.len() {
-            return Err(Error::invalid(format!("TIFF: strip {i} extends past EOF")));
+    let strip_data = |i: usize| -> Result<(&[u8], u32, usize)> {
+        let start = usize::try_from(strip_offsets[i])
+            .map_err(|_| Error::invalid(format!("TIFF: strip {i} offset overflow")))?;
+        let len = usize::try_from(strip_byte_counts[i])
+            .map_err(|_| Error::invalid(format!("TIFF: strip {i} length overflow")))?;
+        let raw = input
+            .get(start..)
+            .and_then(|tail| tail.get(..len))
+            .ok_or_else(|| Error::invalid(format!("TIFF: strip {i} extends past EOF")))?;
+        let rows = rows_per_strip.min(height - i as u32 * rows_per_strip);
+        let expected = ycbcr_strip_bytes(rows);
+        // Ignore any alignment padding after the last row of a raw strip.
+        let raw = if compression == COMPRESSION_NONE {
+            raw.get(..expected).ok_or_else(|| {
+                Error::invalid(format!(
+                    "TIFF: strip {i} short after decompress: got {} bytes, expected {expected}",
+                    raw.len()
+                ))
+            })?
+        } else {
+            raw
+        };
+        Ok((raw, rows, expected))
+    };
+    let reverse =
+        compression == COMPRESSION_NONE && fill_order == FillOrder::LsbFirst && bps_first == 1;
+    if compression == COMPRESSION_NONE && predictor == PREDICTOR_NONE && !reverse {
+        // Copy straight from the input slices into the output plane.
+        let mut data = Vec::with_capacity(buf_cap);
+        for i in 0..needed {
+            data.extend_from_slice(strip_data(i)?.0);
         }
-        let raw = &input[start..end];
-        let rows_this_strip = rows_per_strip.min(height - i as u32 * rows_per_strip);
-        let expected = ycbcr_strip_bytes(rows_this_strip);
+        return Ok(data);
+    }
+    let decode_strip = |i: usize| -> Result<Vec<u8>> {
+        let (raw, rows_this_strip, expected) = strip_data(i)?;
         let ccitt = if matches!(
             compression,
             COMPRESSION_CCITT_HUFFMAN | COMPRESSION_CCITT_T4 | COMPRESSION_CCITT_T6
@@ -1764,7 +1791,7 @@ fn decode_strips(
         // same layout regardless of FillOrder. CCITT-compressed data
         // is already normalised inside `decode_ccitt`, so we only
         // touch the Compression=None path.
-        if compression == COMPRESSION_NONE && fill_order == FillOrder::LsbFirst && bps_first == 1 {
+        if reverse {
             reverse_bits_in_place(&mut strip);
         }
         if predictor == PREDICTOR_HORIZONTAL {
@@ -1805,6 +1832,11 @@ fn decode_strips(
         }
         Ok(strip)
     };
+    // A single strip already owns the entire page in storage order.
+    if needed == 1 {
+        return decode_strip(0);
+    }
+    let mut pixel_buf = Vec::with_capacity(buf_cap);
     crate::par::run_ordered(threads, needed, decode_strip, |_, strip| {
         pixel_buf.extend_from_slice(&strip);
         Ok(())
@@ -3170,26 +3202,24 @@ fn undo_float_predictor(
 // Pixel-format conversions
 // ---------------------------------------------------------------------------
 
-fn build_gray8(src: &[u8], w: u32, h: u32, invert: bool, signed: bool) -> TiffImage {
-    let stride = w as usize;
-    let mut data = src[..stride * h as usize].to_vec();
-    // SampleFormat = 2: map two's-complement signed bytes onto the
-    // unsigned display range with the order-preserving offset-binary
-    // transform (signed min -> 0, signed max -> 255). For 8-bit that
-    // is exactly a sign-bit flip (XOR 0x80). This runs before the
-    // WhiteIsZero polarity inversion, which operates on the unsigned
-    // display value.
-    if signed {
-        for b in data.iter_mut() {
-            *b ^= 0x80;
+/// Reuse the contiguous, unpredicted storage plane as native pixels.
+fn packed_image(mut data: Vec<u8>, w: u32, h: u32, format: TiffPixelFormat) -> TiffImage {
+    let stride = w as usize * format.bytes_per_pixel();
+    debug_assert!(data.len() >= stride * h as usize);
+    data.truncate(stride * h as usize);
+    TiffImage::from_parts(w, h, format, vec![Plane { stride, data }])
+}
+
+fn build_gray8(mut data: Vec<u8>, w: u32, h: u32, invert: bool, signed: bool) -> TiffImage {
+    // Signed to offset-binary flips the high bit. WhiteIsZero flips
+    // every bit. Combine them so each byte is visited at most once.
+    let mask = (if signed { 0x80 } else { 0 }) ^ (if invert { 0xff } else { 0 });
+    if mask != 0 {
+        for b in &mut data {
+            *b ^= mask;
         }
     }
-    if invert {
-        for b in data.iter_mut() {
-            *b = 255 - *b;
-        }
-    }
-    TiffImage::from_parts(w, h, TiffPixelFormat::Gray8, vec![Plane { stride, data }])
+    packed_image(data, w, h, TiffPixelFormat::Gray8)
 }
 
 fn build_gray8_from_4bpp(src: &[u8], w: u32, h: u32, row_bytes: usize, invert: bool) -> TiffImage {
@@ -3225,33 +3255,21 @@ fn build_gray8_from_1bpp(src: &[u8], w: u32, h: u32, row_bytes: usize, invert: b
 }
 
 fn build_gray16le(
-    src: &[u8],
+    mut data: Vec<u8>,
     w: u32,
     h: u32,
     bo: ByteOrder,
     invert: bool,
     signed: bool,
 ) -> TiffImage {
-    let stride = w as usize * 2;
-    let n = (w * h) as usize;
-    let mut data = Vec::with_capacity(stride * h as usize);
-    for i in 0..n {
-        let mut v = bo.read_u16(&src[i * 2..i * 2 + 2]);
-        // SampleFormat = 2: offset-binary map (signed min -> 0, signed
-        // max -> 0xFFFF) is a 16-bit sign-bit flip (XOR 0x8000),
-        // applied before the WhiteIsZero polarity inversion.
-        if signed {
-            v ^= 0x8000;
+    let mask = (if signed { 0x8000 } else { 0 }) ^ (if invert { 0xffff } else { 0 });
+    if mask != 0 || bo == ByteOrder::Big {
+        for sample in data.as_chunks_mut::<2>().0 {
+            let value = bo.read_u16(sample) ^ mask;
+            sample.copy_from_slice(&value.to_le_bytes());
         }
-        let v = if invert { 0xFFFF - v } else { v };
-        data.extend_from_slice(&v.to_le_bytes());
     }
-    TiffImage::from_parts(
-        w,
-        h,
-        TiffPixelFormat::Gray16Le,
-        vec![Plane { stride, data }],
-    )
+    packed_image(data, w, h, TiffPixelFormat::Gray16Le)
 }
 
 /// Decode one IEEE 754 binary16 (half-precision) value from a 16-bit
@@ -3293,7 +3311,7 @@ pub(crate) fn half_to_f32(bits: u16) -> f32 {
 /// job.
 #[allow(clippy::too_many_arguments)]
 fn build_float(
-    src: &[u8],
+    mut src: Vec<u8>,
     w: u32,
     h: u32,
     spp: usize,
@@ -3310,6 +3328,21 @@ fn build_float(
     }
     let alpha = alpha.filter(|_| colour == 3);
     let out_ch = colour + alpha.is_some() as usize;
+    let format = match out_ch {
+        1 => TiffPixelFormat::GrayF32Le,
+        3 => TiffPixelFormat::RgbF32Le,
+        _ => TiffPixelFormat::RgbaF32Le,
+    };
+    // Float32 with the native channel order can stay in its original
+    // buffer, including NaN payloads and unassociated alpha.
+    if bps == 32 && spp == out_ch && !invert && !matches!(alpha, Some((_, true))) {
+        if bo == ByteOrder::Big {
+            for sample in src.as_chunks_mut::<4>().0 {
+                sample.reverse();
+            }
+        }
+        return Ok(packed_image(src, w, h, format));
+    }
     let mut data = Vec::with_capacity(pixels * out_ch * 4);
     let read = |px: &[u8], c: usize| -> f32 {
         let at = c * bytes_per;
@@ -3335,11 +3368,6 @@ fn build_float(
             data.extend_from_slice(&a.to_le_bytes());
         }
     }
-    let format = match out_ch {
-        1 => TiffPixelFormat::GrayF32Le,
-        3 => TiffPixelFormat::RgbF32Le,
-        _ => TiffPixelFormat::RgbaF32Le,
-    };
     let stride = w as usize * out_ch * 4;
     Ok(TiffImage::from_parts(
         w,
@@ -3349,24 +3377,13 @@ fn build_float(
     ))
 }
 
-fn build_rgb24(src: &[u8], w: u32, h: u32) -> TiffImage {
-    let stride = w as usize * 3;
-    let data = src[..stride * h as usize].to_vec();
-    TiffImage::from_parts(w, h, TiffPixelFormat::Rgb24, vec![Plane { stride, data }])
-}
-
-fn build_rgb48le(src: &[u8], w: u32, h: u32, bo: ByteOrder) -> TiffImage {
-    let stride = w as usize * 6;
-    let pixels = (w * h) as usize;
-    let mut data = Vec::with_capacity(stride * h as usize);
-    for i in 0..pixels {
-        let off = i * 6;
-        for c in 0..3 {
-            let v = bo.read_u16(&src[off + c * 2..off + c * 2 + 2]);
-            data.extend_from_slice(&v.to_le_bytes());
+fn build_rgb48le(mut data: Vec<u8>, w: u32, h: u32, bo: ByteOrder) -> TiffImage {
+    if bo == ByteOrder::Big {
+        for sample in data.as_chunks_mut::<2>().0 {
+            sample.swap(0, 1);
         }
     }
-    TiffImage::from_parts(w, h, TiffPixelFormat::Rgb48Le, vec![Plane { stride, data }])
+    packed_image(data, w, h, TiffPixelFormat::Rgb48Le)
 }
 
 fn parse_colormap(words: &[u32], bps: u16) -> Result<Vec<[u8; 3]>> {
@@ -3394,51 +3411,29 @@ fn parse_colormap(words: &[u32], bps: u16) -> Result<Vec<[u8; 3]>> {
 /// byte per pixel (4-bit sources unpacked, high nibble first) plus the
 /// `ColorMap` as an opaque RGBA [`Palette`].
 fn build_pal8(
-    src: &[u8],
+    src: Vec<u8>,
     w: u32,
     h: u32,
     palette: &[[u8; 3]],
     bps: u16,
     row_bytes: usize,
 ) -> TiffImage {
-    let stride = w as usize;
-    let mut data = Vec::with_capacity(stride * h as usize);
-    for y in 0..h as usize {
-        let row = &src[y * row_bytes..y * row_bytes + row_bytes];
-        for x in 0..w as usize {
-            let idx = match bps {
-                8 => row[x],
-                4 => {
-                    let byte = row[x / 2];
-                    if x & 1 == 0 { byte >> 4 } else { byte & 0x0F }
-                }
-                _ => 0,
-            };
-            data.push(idx);
+    let data = if bps == 8 {
+        src
+    } else {
+        debug_assert_eq!(bps, 4);
+        let mut data = Vec::with_capacity(w as usize * h as usize);
+        for row in src.chunks_exact(row_bytes).take(h as usize) {
+            for x in 0..w as usize {
+                let byte = row[x / 2];
+                data.push(if x & 1 == 0 { byte >> 4 } else { byte & 0x0f });
+            }
         }
-    }
-    let mut img = TiffImage::from_parts(w, h, TiffPixelFormat::Pal8, vec![Plane { stride, data }]);
+        data
+    };
+    let mut img = packed_image(data, w, h, TiffPixelFormat::Pal8);
     img.palette = Some(Palette::from_rgb_triples(palette));
     img
-}
-
-/// 8-bit RGBA (`PhotometricInterpretation = 2`, `SamplesPerPixel = 4`,
-/// `ExtraSamples = [2]`): the chunky quadruples verbatim.
-fn build_rgba(src: &[u8], w: u32, h: u32) -> TiffImage {
-    let stride = w as usize * 4;
-    let data = src[..stride * h as usize].to_vec();
-    TiffImage::from_parts(w, h, TiffPixelFormat::Rgba, vec![Plane { stride, data }])
-}
-
-/// CMYK (TIFF 6.0 §16): 4 chunky bytes per pixel ordered C, M, Y, K
-/// where each component is the ink coverage (0 = no ink, 255 = full
-/// ink; `InkSet = 1`). Handed back verbatim as the `Cmyk` layout; the
-/// additive display conversion `R = (255−C)(255−K)/255` (and likewise
-/// for G / B) is [`TiffImage::to_rgb8`].
-fn build_cmyk(src: &[u8], w: u32, h: u32) -> TiffImage {
-    let stride = w as usize * 4;
-    let data = src[..stride * h as usize].to_vec();
-    TiffImage::from_parts(w, h, TiffPixelFormat::Cmyk, vec![Plane { stride, data }])
 }
 
 /// YCbCr → RGB conversion per TIFF 6.0 §22 / ITU-R BT.601 (the

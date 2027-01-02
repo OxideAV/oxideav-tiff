@@ -358,6 +358,14 @@ fn lossless_round_trip_every_native_layout_with_metadata() {
         for (label, opts) in [
             ("none", EncodeOptions::default()),
             (
+                "raw strips",
+                EncodeOptions::default().with_rows_per_strip(2),
+            ),
+            (
+                "single compressed strip",
+                EncodeOptions::default().with_compression(TiffCompression::Lzw),
+            ),
+            (
                 "lzw+predictor+strips",
                 EncodeOptions::default()
                     .with_compression(TiffCompression::Lzw)
@@ -884,4 +892,24 @@ fn directory_index_reads_big_endian_links_and_counts() {
         big[32..40].copy_from_slice(&bad.to_be_bytes());
         assert!(TiffReader::open(&big).is_err());
     }
+}
+
+#[test]
+fn raw_strip_ignores_padding_and_requires_the_complete_plane() {
+    let original = image(PixelFormat::Rgb24, 7, 3);
+    let mut buf = encode(&original, &EncodeOptions::default()).unwrap();
+    let start = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+    let count = u16::from_le_bytes(buf[start..start + 2].try_into().unwrap()) as usize;
+    let entry = (0..count)
+        .map(|i| start + 2 + 12 * i)
+        .find(|&at| buf[at..at + 2] == 279u16.to_le_bytes())
+        .unwrap();
+    let want = 7u32 * 3 * 3;
+    buf.extend([9; 8]);
+    buf[entry + 2..entry + 4].copy_from_slice(&4u16.to_le_bytes());
+    buf[entry + 8..entry + 12].copy_from_slice(&(want + 8).to_le_bytes());
+    let decoded = decode(&buf).unwrap();
+    assert_eq!(decoded, original);
+    buf[entry + 8..entry + 12].copy_from_slice(&(want - 1).to_le_bytes());
+    assert!(decode(&buf).is_err());
 }
